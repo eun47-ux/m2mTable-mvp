@@ -62,6 +62,10 @@ export function registerStructureHandlers() {
           text: match.text,
           confidence: match.confidence,
           at: event.at,
+          when: match.when ?? null,
+          where: match.where ?? null,
+          what: match.what ?? null,
+          emotion: match.emotion ?? null,
         });
         if (match.name && !person.names.includes(match.name)) {
           person.names.push(match.name);

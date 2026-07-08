@@ -34,8 +34,12 @@ const RESPONSE_SCHEMA = {
             text: { type: "string" },
             confidence: { type: "number" },
             name: { type: ["string", "null"] },
+            when: { type: ["string", "null"] },
+            where: { type: ["string", "null"] },
+            what: { type: ["string", "null"] },
+            emotion: { type: ["string", "null"] },
           },
-          required: ["personId", "text", "confidence", "name"],
+          required: ["personId", "text", "confidence", "name", "when", "where", "what", "emotion"],
           additionalProperties: false,
         },
       },
@@ -88,7 +92,9 @@ ${text}
 - 발화 중 사진 자체에 대한 얘기이거나(예: "이건 부산 놀러갔을 때 사진") 특정 인물을 가리키지 않는 부분은 결과에서 뺀다.
 - 발화에서 그 인물의 실제 이름이 명시적으로 언급됐으면 name에 넣고, 아니면 null로 둔다.
 - 외형과 이름/관계까지 명확히 일치할수록 confidence를 1에 가깝게, 이미지로 확인이 애매하면 낮게 준다.
-- 언급되지 않은 인물은 결과 배열에 아예 포함하지 않는다.`;
+- 언급되지 않은 인물은 결과 배열에 아예 포함하지 않는다.
+
+추가로 각 match마다 when(언제)/where(어디서)/what(무엇을)/emotion(감정) 필드도 채운다. 이 값들은 나중에 그 장면을 그림으로 그리는 데 쓰일 것이므로, 있으면 짧고 구체적이며 눈에 보이는 표현으로 쓴다(예: where: "떡볶이 가게", what: "매운 떡볶이를 먹으며 웃음", emotion: "즐거움"). emotion은 그 에피소드/추억 자체의 감정이지, 지금 이 얘기를 하는 발화자의 말투나 기분이 아니다. 이 발화에 해당 정보가 명시적으로 없으면 절대 추측해서 채우지 말고 null로 둔다.`;
 }
 
 async function buildMessageContent(text, people, photoPath) {

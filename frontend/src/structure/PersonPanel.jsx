@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { socket } from '../lib/socket'
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3002'
+const THUMB_WIDTH = 200
+const THUMB_HEIGHT = 140
 
 // personId는 사진마다 겹치지 않게 "photo-<파일명>-person-1"처럼 길게 저장되는데,
 // 화면에 보여줄 땐 뒤의 "person-1"만 짧게 보여준다.
@@ -9,27 +11,78 @@ function shortLabel(personId) {
   return personId.match(/person-\d+$/)?.[0] || personId
 }
 
-// 원본 이미지 하나를 그대로 두고, CSS background-position만 조정해서
-// bbox 부분만 잘라 보여준다(실제 크롭 이미지 파일을 새로 안 만들어도 됨).
+// bbox 영역을 원본 비율 그대로 캔버스에 그린다("contain" 방식 — 억지로 늘려서
+// 꽉 채우지 않고, 박스 비율과 안 맞는 나머지 부분은 회색으로 남긴다).
 function CroppedThumbnail({ photoUrl, bbox }) {
-  const safeWidth = Math.max(0.01, Math.min(0.999, bbox.width))
-  const safeHeight = Math.max(0.01, Math.min(0.999, bbox.height))
+  const canvasRef = useRef(null)
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+    if (!canvas) return
+    const ctx = canvas.getContext('2d')
+    canvas.width = THUMB_WIDTH
+    canvas.height = THUMB_HEIGHT
+    ctx.fillStyle = '#e5e5e5'
+    ctx.fillRect(0, 0, THUMB_WIDTH, THUMB_HEIGHT)
+
+    const img = new Image()
+    img.onload = () => {
+      const safeWidth = Math.max(0.001, Math.min(1, bbox.width))
+      const safeHeight = Math.max(0.001, Math.min(1, bbox.height))
+      const sx = bbox.x * img.naturalWidth
+      const sy = bbox.y * img.naturalHeight
+      const sw = safeWidth * img.naturalWidth
+      const sh = safeHeight * img.naturalHeight
+      if (sw <= 0 || sh <= 0) return
+
+      // 크롭 영역의 실제 비율을 유지한 채 캔버스 안에 최대한 맞추고(letterbox) 가운데 정렬
+      const scale = Math.min(THUMB_WIDTH / sw, THUMB_HEIGHT / sh)
+      const dw = sw * scale
+      const dh = sh * scale
+      const dx = (THUMB_WIDTH - dw) / 2
+      const dy = (THUMB_HEIGHT - dh) / 2
+
+      ctx.drawImage(img, sx, sy, sw, sh, dx, dy, dw, dh)
+    }
+    img.src = photoUrl
+  }, [photoUrl, bbox.x, bbox.y, bbox.width, bbox.height])
 
   return (
-    <div
+    <canvas
+      ref={canvasRef}
       style={{
-        width: 80,
-        height: 100,
-        flexShrink: 0,
+        width: '100%',
+        height: THUMB_HEIGHT,
         borderRadius: 8,
         border: '1px solid #ddd',
-        backgroundColor: '#f2f2f2',
-        backgroundImage: `url(${photoUrl})`,
-        backgroundRepeat: 'no-repeat',
-        backgroundSize: `${100 / safeWidth}% ${100 / safeHeight}%`,
-        backgroundPosition: `${(bbox.x / (1 - safeWidth)) * 100}% ${(bbox.y / (1 - safeHeight)) * 100}%`,
+        display: 'block',
       }}
     />
+  )
+}
+
+// 이미지 생성 프롬프트로 바로 쓸 수 있도록 언제/어디서/무엇을/감정으로 구조화된
+// 한 개의 에피소드 카드. 값이 없는 필드는 "-"로 흐리게 표시한다.
+function EpisodeField({ label, value }) {
+  return (
+    <div style={{ fontSize: 11, color: value ? '#333' : '#bbb', display: 'flex', gap: 4 }}>
+      <span style={{ fontWeight: 600, minWidth: 48 }}>{label}</span>
+      <span>{value || '-'}</span>
+    </div>
+  )
+}
+
+function EpisodeCard({ episode }) {
+  return (
+    <div style={{ border: '1px solid #eee', borderRadius: 8, padding: 8, background: '#fafafa' }}>
+      <EpisodeField label="when" value={episode.when} />
+      <EpisodeField label="where" value={episode.where} />
+      <EpisodeField label="what" value={episode.what} />
+      <EpisodeField label="emotion" value={episode.emotion} />
+      <p style={{ fontSize: 11, color: '#999', margin: '6px 0 0 0', fontStyle: 'italic' }}>
+        "{episode.text}" <span style={{ fontStyle: 'normal' }}>(확률 {episode.confidence})</span>
+      </p>
+    </div>
   )
 }
 
@@ -69,7 +122,15 @@ function PersonPanel({ session }) {
               names,
               episodes: [
                 ...person.episodes,
-                { text: match.text, confidence: match.confidence, at: event.at },
+                {
+                  text: match.text,
+                  confidence: match.confidence,
+                  at: event.at,
+                  when: match.when ?? null,
+                  where: match.where ?? null,
+                  what: match.what ?? null,
+                  emotion: match.emotion ?? null,
+                },
               ],
             }
           }
@@ -85,66 +146,55 @@ function PersonPanel({ session }) {
   const personList = Object.values(persons)
 
   return (
-    <div style={{ maxWidth: 420, marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
+    <div style={{ marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
       <h2 style={{ marginTop: 0 }}>Person Panel</h2>
       <p style={{ fontSize: 12, color: '#888', marginTop: -8 }}>
-        사진 속 인물이 직접 말한 게 아니라, 대화 참여자들이 이 인물에 대해 나눈 이야기가 쌓입니다
+        사진 속 인물이 직접 말한 게 아니라, 대화 참여자들이 이 인물에 대해 나눈 이야기가 인물별 열(column)에
+        에피소드 카드로 쌓입니다
       </p>
 
       {personList.length === 0 && <p style={{ color: '#888' }}>아직 인식된 인물이 없습니다.</p>}
 
-      {personList.map((person) => {
-        const photoUrl = session
-          ? `${BACKEND_URL}/sessions/${session.sessionId}/media/${person.photoFilename}`
-          : null
+      <div style={{ display: 'flex', gap: 12, overflowX: 'auto', paddingBottom: 8 }}>
+        {personList.map((person) => {
+          const photoUrl = session
+            ? `${BACKEND_URL}/sessions/${session.sessionId}/media/${person.photoFilename}`
+            : null
 
-        return (
-          <div
-            key={person.personId}
-            style={{ marginTop: 12, padding: 10, border: '1px solid #eee', borderRadius: 10 }}
-          >
-            <div style={{ display: 'flex', gap: 10 }}>
-              {photoUrl && (
-                <div style={{ position: 'relative', width: 100, flexShrink: 0 }}>
-                  <img src={photoUrl} alt={person.personId} style={{ width: '100%', display: 'block' }} />
-                  <div
-                    style={{
-                      position: 'absolute',
-                      left: `${person.bbox.x * 100}%`,
-                      top: `${person.bbox.y * 100}%`,
-                      width: `${person.bbox.width * 100}%`,
-                      height: `${person.bbox.height * 100}%`,
-                      border: '2px solid #ff3b30',
-                      boxSizing: 'border-box',
-                    }}
-                  />
-                </div>
-              )}
+          return (
+            <div
+              key={person.personId}
+              style={{
+                flex: '0 0 220px',
+                width: 220,
+                border: '1px solid #eee',
+                borderRadius: 10,
+                padding: 10,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 8,
+              }}
+            >
               {photoUrl && <CroppedThumbnail photoUrl={photoUrl} bbox={person.bbox} />}
-              <div style={{ flex: 1 }}>
+              <div>
                 <b style={{ fontSize: 13 }}>
                   {shortLabel(person.personId)}
                   {person.names.length > 0 && ` (${person.names.join(', ')})`}
                 </b>
                 <p style={{ fontSize: 12, color: '#888', margin: '4px 0' }}>
-                  이 인물에 대해 나온 이야기 {person.episodes.length}개
+                  에피소드 {person.episodes.length}개
                 </p>
               </div>
-            </div>
 
-            {person.episodes.length > 0 && (
-              <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0 0 0' }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 {person.episodes.map((ep, idx) => (
-                  <li key={idx} style={{ fontSize: 12, padding: '3px 0', color: '#444' }}>
-                    "{ep.text}"{' '}
-                    <span style={{ color: '#aaa' }}>(이 인물 얘기일 확률 {ep.confidence})</span>
-                  </li>
+                  <EpisodeCard key={idx} episode={ep} />
                 ))}
-              </ul>
-            )}
-          </div>
-        )
-      })}
+              </div>
+            </div>
+          )
+        })}
+      </div>
     </div>
   )
 }

@@ -17,7 +17,16 @@ export async function attributeSpeech(text, people) {
   const matches = pieces.map((piece) => {
     const person = people[cursor % people.length];
     cursor += 1;
-    return { personId: person.personId, text: piece, confidence: 0.5, name: null };
+    return {
+      personId: person.personId,
+      text: piece,
+      confidence: 0.5,
+      name: null,
+      when: null,
+      where: null,
+      what: null,
+      emotion: null,
+    };
   });
 
   return { matches };
