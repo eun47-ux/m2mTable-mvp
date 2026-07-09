@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { socket } from '../lib/socket'
-import { autoCapturePhoto } from '../lib/api'
+import { autoCapturePhoto, uploadPhoto } from '../lib/api'
 
 function pickMimeType() {
   const candidates = ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
@@ -19,8 +19,7 @@ const DIFF_WIDTH = 160
 const DIFF_HEIGHT = 90
 const CHANGE_THRESHOLD = 12 // 그레이스케일 0~255 기준, 이 이상 평균 차이가 나면 "변화 중"
 const STABLE_DURATION_MS = 1500 // 변화가 이 시간만큼 계속 잠잠해야 "안정됐다"고 판단
-const REANALYZE_THRESHOLD = 10 // 마지막으로 분석한 장면과 이만큼도 안 다르면 재분석 안 함
-const DEBOUNCE_MS = 3000 // 캡처 직후 이 시간 동안은 새로 트리거하지 않음
+const DEBOUNCE_MS = 3000 // 캡처 실패 직후 이 시간 동안은 새로 트리거하지 않음
 
 function toGrayscale(imageData) {
   const { data } = imageData
@@ -49,8 +48,12 @@ function RawFeedMonitor({ session, recording }) {
   const [segmentCount, setSegmentCount] = useState(0)
   const [watcherStatus, setWatcherStatus] = useState('watching') // watching | changing | capturing
   const [watcherMessage, setWatcherMessage] = useState('')
+  const [videoDevices, setVideoDevices] = useState([])
+  const [selectedDeviceId, setSelectedDeviceId] = useState('')
 
-  // 마운트 시 한 번만 카메라/마이크 권한을 요청하고, 세션과 무관하게 항상 미리보기를 켜둔다
+  // 마운트 시 한 번만 카메라/마이크 권한을 요청하고, 세션과 무관하게 항상 미리보기를 켜둔다.
+  // 권한을 얻기 전에는 enumerateDevices()가 장치 이름을 안 주기 때문에, 반드시
+  // 이 최초 getUserMedia가 성공한 *뒤에* 장치 목록을 가져와야 이름(예: "iPhone")이 제대로 보인다.
   useEffect(() => {
     let cancelled = false
 
@@ -63,6 +66,15 @@ function RawFeedMonitor({ session, recording }) {
         }
         setStream(mediaStream)
         setCameraStatus('✅ 연결됨')
+
+        const currentDeviceId = mediaStream.getVideoTracks()[0]?.getSettings().deviceId
+        if (currentDeviceId) setSelectedDeviceId(currentDeviceId)
+
+        return navigator.mediaDevices.enumerateDevices()
+      })
+      .then((devices) => {
+        if (cancelled || !devices) return
+        setVideoDevices(devices.filter((d) => d.kind === 'videoinput'))
       })
       .catch((e) => {
         setCameraStatus(`❌ 카메라/마이크 접근 실패: ${e.message}`)
@@ -72,6 +84,24 @@ function RawFeedMonitor({ session, recording }) {
       cancelled = true
     }
   }, [])
+
+  // 카메라 드롭다운에서 다른 장치(예: Continuity Camera로 잡힌 아이폰)를 고르면
+  // 지금 쓰던 스트림을 정리하고 그 장치로 새로 스트림을 받는다. 미리보기/구간
+  // 녹화/Photo Watcher는 전부 stream state 하나만 보고 있어서 이것만 바꾸면 된다.
+  async function handleDeviceChange(deviceId) {
+    setSelectedDeviceId(deviceId)
+    try {
+      const newStream = await navigator.mediaDevices.getUserMedia({
+        video: { deviceId: { exact: deviceId } },
+        audio: true,
+      })
+      stream?.getTracks().forEach((track) => track.stop())
+      setStream(newStream)
+      setCameraStatus('✅ 연결됨')
+    } catch (e) {
+      setCameraStatus(`❌ 카메라 전환 실패: ${e.message}`)
+    }
+  }
 
   // video 미리보기 엘리먼트에 스트림 연결
   useEffect(() => {
@@ -143,6 +173,10 @@ function RawFeedMonitor({ session, recording }) {
 
   // Photo Watcher: 녹음 토글과 무관하게, 세션이 "진행 중"이기만 하면 계속 감시한다
   // (사진을 테이블에 놓는 행위는 대화 시작/녹음과는 별개의 행동이라는 판단).
+  // 지금은 "한 세션 = 사진 한 장" 시나리오라, 자동 감지가 한 번 성공하면(또는
+  // 서버가 이미 그렇다고 알려주면) 그 세션에서는 더 이상 감시하지 않는다 —
+  // 안 그러면 같은 사진이 살짝만 움직여도 새 사진으로 오인해서 계속 재감지된다.
+  // 수동 "지금 바로 캡처" 버튼은 이 잠금과 무관하게 항상 동작(uploadPhoto 사용).
   useEffect(() => {
     const isWatching = session?.status === 'running' && !!stream
     if (!isWatching) return undefined
@@ -153,48 +187,68 @@ function RawFeedMonitor({ session, recording }) {
     let debounceUntil = 0
     let prevGray = null
     let stableSince = null
-    let lastAnalyzedGray = null
+    let intervalId = null
 
     const diffCanvas = diffCanvasRef.current
     const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true })
 
-    async function captureAndAnalyze(source, currentGray) {
+    function captureBlob() {
+      const video = videoRef.current
+      const captureCanvas = captureCanvasRef.current
+      captureCanvas.width = video.videoWidth
+      captureCanvas.height = video.videoHeight
+      const ctx = captureCanvas.getContext('2d')
+      ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height)
+      return new Promise((resolve) => captureCanvas.toBlob(resolve, 'image/jpeg', 0.9))
+    }
+
+    // 상태머신 기다리지 않고 지금 즉시 캡처(수동 버튼) - 세션당 1회 잠금과 무관하게
+    // 항상 통하도록 auto-capture가 아니라 일반 업로드 경로를 그대로 쓴다.
+    manualCaptureRef.current = async () => {
+      if (capturing) return
       capturing = true
-      setWatcherStatus('capturing')
       setWatcherMessage('📸 캡처됨 → 분석 중...')
       try {
-        const video = videoRef.current
-        const captureCanvas = captureCanvasRef.current
-        captureCanvas.width = video.videoWidth
-        captureCanvas.height = video.videoHeight
-        const ctx = captureCanvas.getContext('2d')
-        ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height)
-
-        const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, 'image/jpeg', 0.9))
+        const blob = await captureBlob()
         if (!blob) throw new Error('캡처 실패')
-
-        const data = await autoCapturePhoto(sessionId, blob)
-        lastAnalyzedGray = currentGray
-        setWatcherMessage(
-          `✅ ${source === 'manual' ? '수동 캡처' : '자동 감지'} → 인물 ${data.analysis.peopleCount}명 인식`
-        )
+        const file = new File([blob], 'manual-capture.jpg', { type: 'image/jpeg' })
+        const data = await uploadPhoto(sessionId, file)
+        setWatcherMessage(`✅ 수동 캡처 → 인물 ${data.analysis.peopleCount}명 인식`)
       } catch (e) {
         setWatcherMessage(`❌ 캡처 실패: ${e.message}`)
       } finally {
         capturing = false
-        debounceUntil = Date.now() + DEBOUNCE_MS
-        stableSince = null
-        if (!stopped) setWatcherStatus('watching')
       }
     }
 
-    // 상태머신 기다리지 않고 지금 즉시 캡처(테스트/디버깅용 수동 버튼에서 호출)
-    manualCaptureRef.current = () => {
-      if (capturing) return
-      captureAndAnalyze('manual', prevGray)
+    async function autoTrigger() {
+      capturing = true
+      setWatcherStatus('capturing')
+      setWatcherMessage('📸 캡처됨 → 분석 중...')
+      try {
+        const blob = await captureBlob()
+        if (!blob) throw new Error('캡처 실패')
+
+        const data = await autoCapturePhoto(sessionId, blob)
+        if (data.skipped) {
+          setWatcherMessage('🔒 이 세션은 이미 사진을 인식했습니다 (자동 감지 종료)')
+        } else {
+          setWatcherMessage(`✅ 자동 감지 → 인물 ${data.analysis.peopleCount}명 인식 (자동 감지 종료)`)
+        }
+        // "한 세션 = 사진 한 장" 시나리오이므로, 성공/이미 잠긴 상태 둘 다 더 이상 감시할 필요 없다.
+        stopped = true
+        setWatcherStatus('locked')
+        if (intervalId) clearInterval(intervalId)
+      } catch (e) {
+        setWatcherMessage(`❌ 캡처 실패: ${e.message}`)
+        capturing = false
+        debounceUntil = Date.now() + DEBOUNCE_MS
+        stableSince = null
+        setWatcherStatus('watching')
+      }
     }
 
-    const intervalId = setInterval(() => {
+    intervalId = setInterval(() => {
       if (stopped || capturing) return
       const video = videoRef.current
       if (!video || video.videoWidth === 0) return
@@ -207,7 +261,7 @@ function RawFeedMonitor({ session, recording }) {
       prevGray = gray
 
       if (Date.now() < debounceUntil) {
-        return // 방금 캡처했으니 잠깐 무시
+        return // 방금 캡처 실패했으니 잠깐 무시
       }
 
       if (diff > CHANGE_THRESHOLD) {
@@ -222,17 +276,13 @@ function RawFeedMonitor({ session, recording }) {
       setWatcherStatus('watching')
 
       if (Date.now() - stableSince >= STABLE_DURATION_MS) {
-        const diffFromLastAnalyzed = meanAbsDiff(lastAnalyzedGray, gray)
-        if (lastAnalyzedGray && diffFromLastAnalyzed < REANALYZE_THRESHOLD) {
-          return // 마지막으로 분석했던 장면과 실질적으로 동일 - 재분석 안 함
-        }
-        captureAndAnalyze('auto', gray)
+        autoTrigger()
       }
     }, WATCHER_SAMPLE_INTERVAL_MS)
 
     return () => {
       stopped = true
-      clearInterval(intervalId)
+      if (intervalId) clearInterval(intervalId)
       manualCaptureRef.current = null
     }
   }, [session?.status, session?.sessionId, stream])
@@ -244,6 +294,19 @@ function RawFeedMonitor({ session, recording }) {
     <div style={{ maxWidth: 420, marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
       <h2 style={{ marginTop: 0 }}>Raw Feed Monitor</h2>
       <p>카메라 상태: {cameraStatus}</p>
+      {videoDevices.length > 0 && (
+        <select
+          value={selectedDeviceId}
+          onChange={(e) => handleDeviceChange(e.target.value)}
+          style={{ marginBottom: 8, maxWidth: '100%' }}
+        >
+          {videoDevices.map((d) => (
+            <option key={d.deviceId} value={d.deviceId}>
+              {d.label || `카메라 ${d.deviceId.slice(0, 6)}`}
+            </option>
+          ))}
+        </select>
+      )}
       <video
         ref={videoRef}
         autoPlay
@@ -267,11 +330,16 @@ function RawFeedMonitor({ session, recording }) {
           Photo Watcher:{' '}
           {!isWatching
             ? '세션이 진행 중이어야 감시합니다.'
-            : watcherStatus === 'changing'
-              ? '✋ 변화 감지 중...'
-              : watcherStatus === 'capturing'
-                ? '📸 캡처됨 → 분석 중...'
-                : '👀 감시 중'}
+            : watcherStatus === 'locked'
+              ? '🔒 인식 완료 (이 세션은 더 이상 자동 감지하지 않음)'
+              : watcherStatus === 'changing'
+                ? '✋ 변화 감지 중...'
+                : watcherStatus === 'capturing'
+                  ? '📸 캡처됨 → 분석 중...'
+                  : '👀 감시 중'}
+        </p>
+        <p style={{ margin: '2px 0 0 0', fontSize: 11, color: '#aaa' }}>
+          한 세션에 사진은 한 장만 자동 인식합니다. 다른 사진으로 다시 테스트하려면 아래 수동 캡처를 쓰세요.
         </p>
         {watcherMessage && (
           <p style={{ margin: '4px 0 0 0', fontSize: 12, color: '#888' }}>{watcherMessage}</p>
