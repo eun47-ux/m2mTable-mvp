@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { socket } from '../lib/socket'
+import { autoCapturePhoto } from '../lib/api'
 
 function pickMimeType() {
   const candidates = ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
@@ -11,11 +12,43 @@ function pickMimeType() {
 // (실제 STT를 붙이려면 Whisper에 통째로 넘길 수 있는 파일 단위가 필요하다)
 const SEGMENT_DURATION_MS = 6000
 
+// --- Photo Watcher 설정값 ---
+// 조명/카메라/거리에 따라 실측하면서 조정이 필요한 값들이라 한군데 모아둔다.
+const WATCHER_SAMPLE_INTERVAL_MS = 500 // 이 간격으로 프레임을 저해상도로 샘플링해서 변화를 본다
+const DIFF_WIDTH = 160
+const DIFF_HEIGHT = 90
+const CHANGE_THRESHOLD = 12 // 그레이스케일 0~255 기준, 이 이상 평균 차이가 나면 "변화 중"
+const STABLE_DURATION_MS = 1500 // 변화가 이 시간만큼 계속 잠잠해야 "안정됐다"고 판단
+const REANALYZE_THRESHOLD = 10 // 마지막으로 분석한 장면과 이만큼도 안 다르면 재분석 안 함
+const DEBOUNCE_MS = 3000 // 캡처 직후 이 시간 동안은 새로 트리거하지 않음
+
+function toGrayscale(imageData) {
+  const { data } = imageData
+  const gray = new Uint8ClampedArray(data.length / 4)
+  for (let i = 0; i < gray.length; i++) {
+    const o = i * 4
+    gray[i] = (data[o] + data[o + 1] + data[o + 2]) / 3
+  }
+  return gray
+}
+
+function meanAbsDiff(a, b) {
+  if (!a || !b || a.length !== b.length) return Infinity
+  let sum = 0
+  for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i])
+  return sum / a.length
+}
+
 function RawFeedMonitor({ session, recording }) {
   const videoRef = useRef(null)
+  const diffCanvasRef = useRef(null)
+  const captureCanvasRef = useRef(null)
+  const manualCaptureRef = useRef(null)
   const [stream, setStream] = useState(null)
   const [cameraStatus, setCameraStatus] = useState('카메라 권한 요청 중...')
   const [segmentCount, setSegmentCount] = useState(0)
+  const [watcherStatus, setWatcherStatus] = useState('watching') // watching | changing | capturing
+  const [watcherMessage, setWatcherMessage] = useState('')
 
   // 마운트 시 한 번만 카메라/마이크 권한을 요청하고, 세션과 무관하게 항상 미리보기를 켜둔다
   useEffect(() => {
@@ -108,7 +141,104 @@ function RawFeedMonitor({ session, recording }) {
     }
   }, [recording, session?.status, session?.sessionId, stream])
 
+  // Photo Watcher: 녹음 토글과 무관하게, 세션이 "진행 중"이기만 하면 계속 감시한다
+  // (사진을 테이블에 놓는 행위는 대화 시작/녹음과는 별개의 행동이라는 판단).
+  useEffect(() => {
+    const isWatching = session?.status === 'running' && !!stream
+    if (!isWatching) return undefined
+
+    const sessionId = session.sessionId
+    let stopped = false
+    let capturing = false
+    let debounceUntil = 0
+    let prevGray = null
+    let stableSince = null
+    let lastAnalyzedGray = null
+
+    const diffCanvas = diffCanvasRef.current
+    const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true })
+
+    async function captureAndAnalyze(source, currentGray) {
+      capturing = true
+      setWatcherStatus('capturing')
+      setWatcherMessage('📸 캡처됨 → 분석 중...')
+      try {
+        const video = videoRef.current
+        const captureCanvas = captureCanvasRef.current
+        captureCanvas.width = video.videoWidth
+        captureCanvas.height = video.videoHeight
+        const ctx = captureCanvas.getContext('2d')
+        ctx.drawImage(video, 0, 0, captureCanvas.width, captureCanvas.height)
+
+        const blob = await new Promise((resolve) => captureCanvas.toBlob(resolve, 'image/jpeg', 0.9))
+        if (!blob) throw new Error('캡처 실패')
+
+        const data = await autoCapturePhoto(sessionId, blob)
+        lastAnalyzedGray = currentGray
+        setWatcherMessage(
+          `✅ ${source === 'manual' ? '수동 캡처' : '자동 감지'} → 인물 ${data.analysis.peopleCount}명 인식`
+        )
+      } catch (e) {
+        setWatcherMessage(`❌ 캡처 실패: ${e.message}`)
+      } finally {
+        capturing = false
+        debounceUntil = Date.now() + DEBOUNCE_MS
+        stableSince = null
+        if (!stopped) setWatcherStatus('watching')
+      }
+    }
+
+    // 상태머신 기다리지 않고 지금 즉시 캡처(테스트/디버깅용 수동 버튼에서 호출)
+    manualCaptureRef.current = () => {
+      if (capturing) return
+      captureAndAnalyze('manual', prevGray)
+    }
+
+    const intervalId = setInterval(() => {
+      if (stopped || capturing) return
+      const video = videoRef.current
+      if (!video || video.videoWidth === 0) return
+
+      diffCtx.drawImage(video, 0, 0, DIFF_WIDTH, DIFF_HEIGHT)
+      const imageData = diffCtx.getImageData(0, 0, DIFF_WIDTH, DIFF_HEIGHT)
+      const gray = toGrayscale(imageData)
+
+      const diff = meanAbsDiff(prevGray, gray)
+      prevGray = gray
+
+      if (Date.now() < debounceUntil) {
+        return // 방금 캡처했으니 잠깐 무시
+      }
+
+      if (diff > CHANGE_THRESHOLD) {
+        stableSince = null
+        setWatcherStatus('changing')
+        setWatcherMessage('✋ 변화 감지 중...')
+        return
+      }
+
+      // 변화가 잠잠함 - 안정 판정 타이머 시작/유지
+      if (stableSince === null) stableSince = Date.now()
+      setWatcherStatus('watching')
+
+      if (Date.now() - stableSince >= STABLE_DURATION_MS) {
+        const diffFromLastAnalyzed = meanAbsDiff(lastAnalyzedGray, gray)
+        if (lastAnalyzedGray && diffFromLastAnalyzed < REANALYZE_THRESHOLD) {
+          return // 마지막으로 분석했던 장면과 실질적으로 동일 - 재분석 안 함
+        }
+        captureAndAnalyze('auto', gray)
+      }
+    }, WATCHER_SAMPLE_INTERVAL_MS)
+
+    return () => {
+      stopped = true
+      clearInterval(intervalId)
+      manualCaptureRef.current = null
+    }
+  }, [session?.status, session?.sessionId, stream])
+
   const isActive = recording && session?.status === 'running'
+  const isWatching = session?.status === 'running' && !!stream
 
   return (
     <div style={{ maxWidth: 420, marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
@@ -121,6 +251,9 @@ function RawFeedMonitor({ session, recording }) {
         playsInline
         style={{ width: '100%', borderRadius: 8, background: '#000' }}
       />
+      <canvas ref={diffCanvasRef} width={DIFF_WIDTH} height={DIFF_HEIGHT} style={{ display: 'none' }} />
+      <canvas ref={captureCanvasRef} style={{ display: 'none' }} />
+
       {isActive ? (
         <p>
           🔴 녹화 중 · 전송된 구간: {segmentCount}개 (약 {SEGMENT_DURATION_MS / 1000}초 간격)
@@ -128,6 +261,29 @@ function RawFeedMonitor({ session, recording }) {
       ) : (
         <p style={{ color: '#888' }}>녹음을 시작하면 자동으로 서버에 전송합니다.</p>
       )}
+
+      <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid #eee' }}>
+        <p style={{ margin: 0, fontSize: 13 }}>
+          Photo Watcher:{' '}
+          {!isWatching
+            ? '세션이 진행 중이어야 감시합니다.'
+            : watcherStatus === 'changing'
+              ? '✋ 변화 감지 중...'
+              : watcherStatus === 'capturing'
+                ? '📸 캡처됨 → 분석 중...'
+                : '👀 감시 중'}
+        </p>
+        {watcherMessage && (
+          <p style={{ margin: '4px 0 0 0', fontSize: 12, color: '#888' }}>{watcherMessage}</p>
+        )}
+        <button
+          disabled={!isWatching}
+          onClick={() => manualCaptureRef.current?.()}
+          style={{ marginTop: 6 }}
+        >
+          📸 지금 바로 캡처
+        </button>
+      </div>
     </div>
   )
 }

@@ -313,6 +313,29 @@
 - **확인 방법**: 5인 사진(검정 재킷/줄무늬/흰옷 색이 뚜렷한) 업로드 후 "왼쪽 검정 재킷=나, 오른쪽 흰옷=윤아(어제 학교 끝나고 떡볶이 가게에서 떡볶이 먹으며 웃음), 가운데 줄무늬=지윤(등하교)"을 주입 → Person Panel 보드에서 윤아 카드가 🕐어제/📍떡볶이 가게/📝떡볶이를 먹으며 웃음/🙂즐거움으로 정확히 채워지고, 본인/지윤 카드는 (해당 정보가 발화에 없었으므로) 전부 "-"로 정직하게 비어있는 것을 스크린샷으로 확인. 언급 안 된 나머지 인물(person-1, 4, 5)은 카드 자체가 안 생기는 것도 확인.
 - **관련 설계**: ARCHITECTURE.md 3장(Structure = Ground의 판단을 인물별로 누적 — 이번에 에피소드의 내부 구조만 richer해짐, Person-primary 원칙 자체는 그대로), Decision Log(추후 이미지 생성 단계에서 이 구조화 필드를 프롬프트로 바로 소비할 수 있게 설계).
 
+#### Step 10.8 보완 — 아이콘→텍스트 라벨, 크롭 썸네일 비율 보존 ✅ 완료
+- **문제 제기**(사용자 발견): 카드의 🕐📍📝🙂 아이콘 대신 `when`/`where`/`what`/`emotion` 텍스트 라벨을 원함. 또한 크롭 썸네일이 고정 박스에 억지로 꽉 채워지도록(`background-size`를 가로/세로 다르게 늘림) 되어 있어서 인물 비율이 찌그러짐.
+- **수정**: `EpisodeField`를 아이콘 대신 `label` prop(영문 텍스트)으로 변경. `CroppedThumbnail`을 CSS `background-size` 트릭에서 `<canvas>` 기반으로 교체 — bbox 크롭 영역의 실제 비율을 유지한 채(`Math.min(가로비, 세로비)`로 스케일) 캔버스 중앙에 그리고, 남는 여백은 회색(`#e5e5e5`)으로 채움(letterbox). 픽셀 읽기(`toDataURL`/`getImageData`)를 안 하므로 크로스오리진(5173→3002) 이미지를 CORS 설정 없이도 문제없이 그릴 수 있음.
+- **확인 방법**: 세로로 긴 인물 크롭(가로:세로 ≈ 0.4)을 200x140 박스에 표시했을 때 좌우로 회색 여백이 생기고 인물 비율 자체는 안 찌그러지는 것을 스크린샷으로 확인.
+
+### Step 10.9 — Photo Watcher: 웹캠에서 "사진이 놓이는 순간" 자동 감지 ✅ 완료
+- **문제 제기**(사용자 질문에서 출발): "웹캠으로 인식" 모드가 실제로 뭘 하는지 물어봐서 코드를 다시 확인해보니, **지금까지 웹캠 모드는 오디오/영상 구간을 6초씩 잘라 저장하는 것(STT용)만 하고 있었고, 인물 인식(Vision)은 전혀 트리거하지 않고 있었다** — `analyzePhoto`를 호출하는 곳은 코드 전체에서 사진 업로드 라우트 하나뿐이었음. ARCHITECTURE.md에서 원래 구상했던 "Photo Watcher(경량·연속 변화 감지) → Photo Analyzer(1회성 정밀 인식)" 중 Watcher 쪽이 실제로는 구현된 적이 없었던 것.
+- **목표**: 물리적 테이블에 사진을 "놓는" 행위를 웹캠으로 스스로 감지해서, 사람이 업로드 버튼을 누르지 않아도 자동으로 Photo Analyzer(기존 YOLO 파이프라인)가 돌게 한다. 나중에 실제 물리적 서비스(카메라가 테이블을 내려다보는 키오스크 형태)로 갈 때도 그대로 확장 가능한 구조로 설계.
+- **내용**:
+  - `backend/src/api/senseRoutes.js` — 사진 저장+인식 로직을 `handlePhotoUpload(req, res, source)` 공통 함수로 뽑아내고, 기존 `/upload-photo`(수동)와 새 `/auto-capture`(자동 감지) 두 라우트가 이 함수를 공유. `sense:photo-uploaded` 이벤트에 `source: "manual-upload" | "auto-capture"` 태그를 추가(Speech Debug의 `injected: true`와 같은 이유 — 나중에 `events.jsonl` 볼 때 실제 카메라 감지인지 테스트용 업로드인지 구분하기 위함). Ground/Structure/PersonPanel은 이벤트 모양이 그대로라 전혀 수정 안 함.
+  - `frontend/src/lib/api.js` — `autoCapturePhoto(sessionId, blob)` 추가(`uploadPhoto`와 동일하되 파일 대신 캔버스 Blob 전송).
+  - `frontend/src/raw-feed-monitor/RawFeedMonitor.jsx`에 Photo Watcher 상태머신 추가:
+    - 500ms마다 비디오 프레임을 160x90 캔버스로 축소해서 그레이스케일 평균 절대 차이(mean abs diff)를 이전 샘플과 비교.
+    - `IDLE → CHANGING(diff > 임계값) → 그 상태가 1.5초 이상 조용히 유지되면 STABLE → TRIGGER`. 트리거 시점에 마지막으로 실제 분석했던 프레임과도 다시 비교해서, 실질적으로 같은 장면이면(예: 손이 스쳐 지나간 것) 재분석하지 않고 건너뜀.
+    - 트리거되면 원본 해상도로 별도 캔버스에 캡처 → `autoCapturePhoto` 호출 → 3초 debounce.
+    - 임계값들(`CHANGE_THRESHOLD=12`, `STABLE_DURATION_MS=1500`, `REANALYZE_THRESHOLD=10`, `DEBOUNCE_MS=3000`)은 전부 파일 상단에 이름 붙여 모아둠 — 조명/카메라 환경에 따라 실측하며 튜닝해야 하는 값이라는 것을 사용자와 사전에 합의함.
+    - 상태머신을 기다리지 않고 강제로 지금 캡처하는 "📸 지금 바로 캡처" 수동 버튼도 같이 추가(Speech Debug의 수동 입력과 같은 취지 — 튜닝/디버깅용).
+    - Photo Watcher는 "녹음 시작" 토글과 무관하게 세션이 "진행 중"이기만 하면 자동으로 항상 감시함(사진 업로드 탭이 언제든 가능한 것과 같은 원칙 — 사용자와 사전 확인).
+  - `RawFeedMonitor` 하단에 Watcher 상태("👀 감시 중" / "✋ 변화 감지 중..." / "📸 캡처됨 → 분석 중...")를 표시해서 연구자가 눈으로 확인 가능하게 함.
+- **검증 방법**: 실제 웹캠 대신, ffmpeg로 "빈 회색 화면 2초 + 실제 5인 사진을 6초간 고정" 합성 영상(.y4m)을 만들어서 Chromium의 `--use-file-for-fake-video-capture` 옵션으로 "가짜 웹캠"에 흘려보냄 → Photo Watcher가 변화(회색→사진 전환)를 감지하고 안정화된 뒤 자동으로 캡처 → Timeline Inspector에 "🖼️ 사진 업로드 + 인식 완료 (5명, real, 자동 캡처)"가 뜨고 Person Panel에도 5명이 정상적으로 채워지는 것을 확인(실제 YOLO가 그 사진에서 뽑은 인원수와 정확히 일치).
+- **알려진 한계(이번 범위 밖)**: (1) 임계값은 이번 테스트 환경 기준 값이라 실제 웹캠/조명에서는 다시 튜닝이 필요할 수 있음. (2) 한 프레임에 사진이 여러 장 동시에 놓이는 경우 지금 로직은 구분 못 하고 그 프레임에서 검출된 사람 전부를 하나의 "사진"으로 묶어서 처리함(8장에서 이미 열어둔 다중 사진 확장 지점, 이번엔 손 안 댐). (3) 조명 변화나 카메라 흔들림도 "변화"로 오인할 수 있음 — 실제 배포 환경에서 재검증 필요.
+- **관련 설계**: ARCHITECTURE.md 3장(Perceive:Scene = Photo Watcher(경량·연속) + Photo Analyzer(1회성·중량) 이원 구조 — 이번에 Watcher 쪽을 처음 실제로 구현), 5장(나중에 물리적 카메라로 바뀌어도 Sense 레이어가 어댑터 형태라 diff 로직만 옮기면 확장 가능하다는 점 논의).
+
 ### (이후, 이번 계획 범위 밖) Step 11+
 - Replay 모드(저장된 `events.jsonl`을 다시 재생), Hand Tracking 추가, 다중 카메라 — `ARCHITECTURE.md` 5장·8장에서 이미 열어둔 확장 지점. 지금은 손대지 않는다.
 

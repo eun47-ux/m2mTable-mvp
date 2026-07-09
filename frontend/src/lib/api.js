@@ -45,6 +45,17 @@ export function uploadPhoto(sessionId, file) {
   });
 }
 
+// Photo Watcher가 캔버스에서 잘라낸 이미지 Blob을 그대로 보낸다.
+// 서버의 저장/인식 로직은 uploadPhoto와 완전히 동일 — source만 auto-capture로 남는다.
+export function autoCapturePhoto(sessionId, blob) {
+  const form = new FormData();
+  form.append("photo", blob, "auto-capture.jpg");
+  return requestJson(`/api/session/${sessionId}/auto-capture`, {
+    method: "POST",
+    body: form,
+  });
+}
+
 export function injectSpeech(sessionId, text) {
   return requestJson(`/api/session/${sessionId}/inject-speech`, {
     method: "POST",
