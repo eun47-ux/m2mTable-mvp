@@ -64,12 +64,12 @@ export function injectSpeech(sessionId, text) {
   });
 }
 
-// ComfyUI로 에피소드 하나를 실제 장면 이미지로 만든다. 느리므로(수십 초) 호출하는
+// ComfyUI로 scene 하나를 실제 장면 이미지로 만든다. 느리므로(수십 초) 호출하는
 // 쪽에서 로딩 상태를 따로 관리해야 한다.
-export function generateSceneImage(sessionId, personId, episodeIndex) {
+export function generateSceneImage(sessionId, sceneId) {
   return requestJson(`/api/session/${sessionId}/generate-image`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ personId, episodeIndex }),
+    body: JSON.stringify({ sceneId }),
   });
 }

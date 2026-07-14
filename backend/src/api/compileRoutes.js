@@ -10,13 +10,13 @@ const router = Router();
 router.post("/session/:sessionId/generate-image", async (req, res) => {
   try {
     const { sessionId } = req.params;
-    const { personId, episodeIndex } = req.body || {};
+    const { sceneId } = req.body || {};
 
-    if (!personId || episodeIndex === undefined || episodeIndex === null) {
-      return res.status(400).json({ ok: false, error: "personId와 episodeIndex가 필요합니다." });
+    if (!sceneId) {
+      return res.status(400).json({ ok: false, error: "sceneId가 필요합니다." });
     }
 
-    const result = await generateSceneImage({ sessionId, personId, episodeIndex });
+    const result = await generateSceneImage({ sessionId, sceneId });
     res.json({ ok: true, ...result });
   } catch (e) {
     res.status(400).json({ ok: false, error: e.message });

@@ -3,8 +3,11 @@ import { socket } from '../lib/socket'
 import { generateSceneImage } from '../lib/api'
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3002'
-const THUMB_WIDTH = 200
-const THUMB_HEIGHT = 140
+const THUMB_WIDTH = 160
+const THUMB_HEIGHT = 110
+// 인물이 적으면 컬럼이 패널 폭을 꽉 채우도록 늘어나고(1fr), 인물이 많아지면
+// 이 값 밑으로는 안 좁아지는 대신 패널이 가로 스크롤된다.
+const MIN_COLUMN_WIDTH = 100
 
 // personId는 사진마다 겹치지 않게 "photo-<파일명>-person-1"처럼 길게 저장되는데,
 // 화면에 보여줄 땐 뒤의 "person-1"만 짧게 보여준다.
@@ -62,8 +65,6 @@ function CroppedThumbnail({ photoUrl, bbox }) {
   )
 }
 
-// 이미지 생성 프롬프트로 바로 쓸 수 있도록 언제/어디서/무엇을/감정으로 구조화된
-// 한 개의 에피소드 카드. 값이 없는 필드는 "-"로 흐리게 표시한다.
 function EpisodeField({ label, value }) {
   return (
     <div style={{ fontSize: 11, color: value ? '#333' : '#bbb', display: 'flex', gap: 4 }}>
@@ -73,96 +74,50 @@ function EpisodeField({ label, value }) {
   )
 }
 
-function EpisodeCard({ episode, resolveLabel, imageState, onGenerateImage, imageUrl }) {
-  const companionLabels = (episode.companions || []).map(resolveLabel).filter(Boolean)
-  const status = imageState?.status || 'idle'
-
-  return (
-    <div style={{ border: '1px solid #eee', borderRadius: 8, padding: 8, background: '#fafafa' }}>
-      <EpisodeField label="when" value={episode.when} />
-      <EpisodeField label="where" value={episode.where} />
-      <EpisodeField label="what" value={episode.what} />
-      <EpisodeField label="emotion" value={episode.emotion} />
-      <EpisodeField label="with" value={companionLabels.length > 0 ? companionLabels.join(', ') : null} />
-      <p style={{ fontSize: 11, color: '#999', margin: '6px 0 0 0', fontStyle: 'italic' }}>
-        "{episode.text}" <span style={{ fontStyle: 'normal' }}>(확률 {episode.confidence})</span>
-      </p>
-
-      {status === 'done' && imageUrl && (
-        <img
-          src={imageUrl}
-          alt="생성된 장면"
-          style={{ width: '100%', borderRadius: 6, marginTop: 6, display: 'block' }}
-        />
-      )}
-      {status === 'error' && (
-        <p style={{ fontSize: 11, color: 'crimson', margin: '6px 0 0 0' }}>❌ {imageState.error}</p>
-      )}
-
-      <button
-        onClick={onGenerateImage}
-        disabled={status === 'loading'}
-        style={{ marginTop: 6, fontSize: 12 }}
-      >
-        {status === 'loading' ? '⏳ 생성 중...' : status === 'done' ? '🎨 다시 생성' : '🎨 이미지 생성'}
-      </button>
-    </div>
-  )
-}
-
 function PersonPanel({ session }) {
-  const [persons, setPersons] = useState({}) // personId -> { personId, photoFilename, bbox, names, episodes }
-  // "personId:episodeIndex" -> { status: 'loading'|'done'|'error', filename?, error? }
+  // personId -> { personId, photoFilename, bbox, names, isOwner } — 신원 정보만.
+  const [persons, setPersons] = useState({})
+  // scene은 세션 레벨의 독립 배열(행). 인물은 열이고, 참여 여부는 scene.participants로 판단한다 —
+  // 인물마다 따로 복사해서 저장하지 않으므로 대칭이 저절로 보장된다.
+  const [scenes, setScenes] = useState([])
+  // sceneId -> { status: 'loading'|'done'|'error', filename?, error? }
   const [imageStates, setImageStates] = useState({})
 
   useEffect(() => {
     const handleEvent = (event) => {
       if (event.type === 'sense:photo-uploaded') {
-        setPersons((prev) => {
-          const next = { ...prev }
-          for (const p of event.people || []) {
-            next[p.personId] = {
-              personId: p.personId,
-              photoFilename: event.filename,
-              bbox: p.bbox,
-              names: [],
-              episodes: [],
-            }
+        // 세션당 사진은 최신 것으로 교체한다 — 안 그러면 같은 세션에서
+        // 재업로드/재캡처할 때마다 이전 사진의 인물이 안 지워지고 계속 쌓인다.
+        const next = {}
+        for (const p of event.people || []) {
+          next[p.personId] = {
+            personId: p.personId,
+            photoFilename: event.filename,
+            bbox: p.bbox,
+            names: [],
+            isOwner: false,
           }
-          return next
-        })
+        }
+        setPersons(next)
       }
 
       if (event.type === 'ground:linked') {
-        setPersons((prev) => {
-          const next = { ...prev }
-          for (const match of event.matches || []) {
-            const person = next[match.personId]
-            if (!person) continue
-            const names =
-              match.name && !person.names.includes(match.name)
-                ? [...person.names, match.name]
-                : person.names
-            next[match.personId] = {
-              ...person,
-              names,
-              episodes: [
-                ...person.episodes,
-                {
-                  text: match.text,
-                  confidence: match.confidence,
-                  at: event.at,
-                  when: match.when ?? null,
-                  where: match.where ?? null,
-                  what: match.what ?? null,
-                  emotion: match.emotion ?? null,
-                  companions: match.companions ?? [],
-                },
-              ],
+        if (event.people?.length) {
+          setPersons((prev) => {
+            const next = { ...prev }
+            for (const p of event.people) {
+              const person = next[p.personId]
+              if (!person) continue
+              const names =
+                p.name && !person.names.includes(p.name) ? [...person.names, p.name] : person.names
+              next[p.personId] = { ...person, names, isOwner: person.isOwner || !!p.isSelf }
             }
-          }
-          return next
-        })
+            return next
+          })
+        }
+        if (event.scenes?.length) {
+          setScenes((prev) => [...prev, ...event.scenes])
+        }
       }
     }
 
@@ -171,10 +126,14 @@ function PersonPanel({ session }) {
   }, [])
 
   const personList = Object.values(persons)
+  const gridTemplateColumns = `repeat(${Math.max(personList.length, 1)}, minmax(${MIN_COLUMN_WIDTH}px, 1fr))`
 
-  // companions에 담긴 personId를 사람이 알아볼 수 있는 라벨로 바꾼다. 이름이 아직
-  // 안 나온 사람과 나온 사람을 한눈에 구분할 수 있도록, 이름 칸을 항상 남겨둔다
-  // (이름을 알면 "person-4 (윤아)", 모르면 "person-4 (-)"). 못 찾으면 personId를 그대로.
+  function sceneCountFor(personId) {
+    return scenes.filter((s) => s.participants?.includes(personId)).length
+  }
+
+  // 이름이 아직 안 나온 사람과 나온 사람을 한눈에 구분할 수 있도록, 이름 칸을 항상 남겨둔다
+  // (이름을 알면 "person-4 (윤아)", 모르면 "person-4 (-)").
   function nameSlot(names) {
     return names.length > 0 ? names.join(', ') : '-'
   }
@@ -185,14 +144,13 @@ function PersonPanel({ session }) {
     return `${shortLabel(p.personId)} (${nameSlot(p.names)})`
   }
 
-  async function handleGenerateImage(personId, episodeIndex) {
-    const key = `${personId}:${episodeIndex}`
-    setImageStates((prev) => ({ ...prev, [key]: { status: 'loading' } }))
+  async function handleGenerateImage(sceneId) {
+    setImageStates((prev) => ({ ...prev, [sceneId]: { status: 'loading' } }))
     try {
-      const data = await generateSceneImage(session.sessionId, personId, episodeIndex)
-      setImageStates((prev) => ({ ...prev, [key]: { status: 'done', filename: data.filename } }))
+      const data = await generateSceneImage(session.sessionId, sceneId)
+      setImageStates((prev) => ({ ...prev, [sceneId]: { status: 'done', filename: data.filename } }))
     } catch (e) {
-      setImageStates((prev) => ({ ...prev, [key]: { status: 'error', error: e.message } }))
+      setImageStates((prev) => ({ ...prev, [sceneId]: { status: 'error', error: e.message } }))
     }
   }
 
@@ -200,81 +158,114 @@ function PersonPanel({ session }) {
     <div style={{ marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
       <h2 style={{ marginTop: 0 }}>Person Panel</h2>
       <p style={{ fontSize: 12, color: '#888', marginTop: -8 }}>
-        사진 속 인물이 직접 말한 게 아니라, 대화 참여자들이 이 인물에 대해 나눈 이야기가 인물별 열(column)에
-        에피소드 카드로 쌓입니다
+        세로축은 장면(scene) 하나하나, 가로축은 인물입니다. 체크된 칸이 그 장면에 함께 있었던
+        사람입니다 — 같은 장면이 인물마다 복사되지 않고 한 번만 저장됩니다.
       </p>
 
       {personList.length === 0 && <p style={{ color: '#888' }}>아직 인식된 인물이 없습니다.</p>}
 
-      <div style={{ display: 'flex', gap: 12, overflowX: 'auto', paddingBottom: 8 }}>
-        {personList.map((person) => {
-          const photoUrl = session
-            ? `${BACKEND_URL}/sessions/${session.sessionId}/media/${person.photoFilename}`
-            : null
+      {personList.length > 0 && (
+        <div style={{ overflowX: 'auto', paddingBottom: 8 }}>
+          {/* 인물 헤더 행 — 아래 모든 scene 행과 같은 grid-template-columns를 써서 열이 정렬되게 한다 */}
+          <div style={{ display: 'grid', gridTemplateColumns, gap: 8 }}>
+            {personList.map((person) => {
+              const photoUrl = session
+                ? `${BACKEND_URL}/sessions/${session.sessionId}/media/${person.photoFilename}`
+                : null
+              return (
+                <div key={person.personId}>
+                  {photoUrl && <CroppedThumbnail photoUrl={photoUrl} bbox={person.bbox} />}
+                  <b style={{ fontSize: 12 }}>
+                    {shortLabel(person.personId)} ({nameSlot(person.names)})
+                  </b>
+                  <div style={{ fontSize: 10, color: '#888' }}>
+                    에피소드 {sceneCountFor(person.personId)}개
+                  </div>
+                  {person.isOwner && (
+                    <div style={{ fontSize: 10, color: '#888' }}>사진 주인</div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
 
-          return (
-            <div
-              key={person.personId}
-              style={{
-                flex: '0 0 220px',
-                width: 220,
-                border: '1px solid #eee',
-                borderRadius: 10,
-                padding: 10,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 8,
-              }}
-            >
-              {photoUrl && <CroppedThumbnail photoUrl={photoUrl} bbox={person.bbox} />}
-              {(() => {
-                // "무엇을(what)"이 명확한 에피소드만 카드로 만든다 — 자기소개("이 사람이 나야")나
-                // 이름만 언급된 발화처럼 장면이라 부르기 애매한 것까지 카드로 쌓이면 나중에
-                // 이미지 생성용으로 쓸 때 노이즈가 된다. 원본 데이터(memory.json/events.jsonl)는
-                // 이 필터와 무관하게 전부 그대로 남는다 — 화면에 보여주는 것만 추린다.
-                // originalIndex는 서버의 person.episodes 배열 인덱스와 맞춰야 이미지 생성
-                // 요청이 정확한 에피소드를 가리킨다(필터링 후 화면 순서와는 다를 수 있음).
-                const sceneEpisodes = person.episodes
-                  .map((episode, originalIndex) => ({ episode, originalIndex }))
-                  .filter((item) => item.episode.what)
-                return (
-                  <>
-                    <div>
-                      <b style={{ fontSize: 13 }}>
-                        {shortLabel(person.personId)} ({nameSlot(person.names)})
-                      </b>
-                      <p style={{ fontSize: 12, color: '#888', margin: '4px 0' }}>
-                        에피소드 {sceneEpisodes.length}개
-                      </p>
-                    </div>
+          {scenes.length === 0 && (
+            <p style={{ color: '#888', fontSize: 12, marginTop: 12 }}>아직 나온 장면이 없습니다.</p>
+          )}
 
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                      {sceneEpisodes.map(({ episode, originalIndex }) => {
-                        const key = `${person.personId}:${originalIndex}`
-                        const imageState = imageStates[key]
-                        const imageUrl =
-                          imageState?.status === 'done' && session
-                            ? `${BACKEND_URL}/sessions/${session.sessionId}/generated-images/${imageState.filename}`
-                            : null
-                        return (
-                          <EpisodeCard
-                            key={originalIndex}
-                            episode={episode}
-                            resolveLabel={resolveLabel}
-                            imageState={imageState}
-                            imageUrl={imageUrl}
-                            onGenerateImage={() => handleGenerateImage(person.personId, originalIndex)}
-                          />
-                        )
-                      })}
-                    </div>
-                  </>
-                )
-              })()}
-            </div>
-          )
-        })}
-      </div>
+          {/* scene마다 한 행 — 위 헤더와 정렬된 체크 표시 + 그 아래 상세 카드(전체 폭, 1번만) */}
+          {scenes.map((scene) => {
+            const imageState = imageStates[scene.sceneId]
+            const imageUrl =
+              imageState?.status === 'done' && session
+                ? `${BACKEND_URL}/sessions/${session.sessionId}/generated-images/${imageState.filename}`
+                : null
+            const status = imageState?.status || 'idle'
+            const participantLabels = (scene.participants || []).map(resolveLabel)
+
+            return (
+              <div key={scene.sceneId} style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid #eee' }}>
+                <div style={{ display: 'grid', gridTemplateColumns, gap: 8 }}>
+                  {personList.map((person) => {
+                    const isIn = scene.participants?.includes(person.personId)
+                    return (
+                      <div
+                        key={person.personId}
+                        style={{
+                          textAlign: 'center',
+                          fontSize: 16,
+                          color: isIn ? '#2a9d3f' : '#ddd',
+                        }}
+                      >
+                        {isIn ? '✅' : '—'}
+                      </div>
+                    )
+                  })}
+                </div>
+
+                <div
+                  style={{
+                    marginTop: 6,
+                    border: '1px solid #eee',
+                    borderRadius: 8,
+                    padding: 10,
+                    background: '#fafafa',
+                    maxWidth: 480,
+                  }}
+                >
+                  <EpisodeField label="when" value={scene.when} />
+                  <EpisodeField label="where" value={scene.where} />
+                  <EpisodeField label="what" value={scene.what} />
+                  <EpisodeField label="emotion" value={scene.emotion} />
+                  <EpisodeField label="with" value={participantLabels.join(', ')} />
+                  <p style={{ fontSize: 11, color: '#999', margin: '6px 0 0 0', fontStyle: 'italic' }}>
+                    "{scene.text}" <span style={{ fontStyle: 'normal' }}>(확률 {scene.confidence})</span>
+                  </p>
+
+                  {status === 'done' && imageUrl && (
+                    <img
+                      src={imageUrl}
+                      alt="생성된 장면"
+                      style={{ width: '100%', borderRadius: 6, marginTop: 6, display: 'block' }}
+                    />
+                  )}
+                  {status === 'error' && (
+                    <p style={{ fontSize: 11, color: 'crimson', margin: '6px 0 0 0' }}>❌ {imageState.error}</p>
+                  )}
+
+                  <button
+                    onClick={() => handleGenerateImage(scene.sceneId)}
+                    disabled={status === 'loading'}
+                    style={{ marginTop: 6, fontSize: 12 }}
+                  >
+                    {status === 'loading' ? '⏳ 생성 중...' : status === 'done' ? '🎨 다시 생성' : '🎨 이미지 생성'}
+                  </button>
+                </div>
+              </div>
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }
