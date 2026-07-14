@@ -26,3 +26,8 @@ export const VISION_ADAPTER = process.env.VISION_ADAPTER || "mock";
 export const STT_ADAPTER = process.env.STT_ADAPTER || "mock";
 export const GROUND_ADAPTER = process.env.GROUND_ADAPTER || "mock";
 export const OPENAI_API_KEY = process.env.OPENAI_API_KEY || "";
+
+// 장면 이미지 생성용 ComfyUI 서버 (레거시 2025_LBW_M2M와 동일한 서버/워크플로우 재사용)
+export const COMFY_URL = process.env.COMFY_URL || "http://143.248.107.38:8188";
+export const COMFY_API_KEY = process.env.COMFY_API_KEY || "";
+export const IMAGE_WORKFLOW_PATH = path.join(__dirname, "workflows", "scene_image_api.json");

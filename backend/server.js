@@ -7,6 +7,7 @@ import { PORT, FRONTEND_ORIGIN, SESSIONS_DIR } from "./config.js";
 import sessionRoutes from "./src/api/sessionRoutes.js";
 import senseRoutes from "./src/api/senseRoutes.js";
 import debugRoutes from "./src/api/debugRoutes.js";
+import compileRoutes from "./src/api/compileRoutes.js";
 import { registerSenseHandlers } from "./src/sense/senseSocket.js";
 import { bus } from "./src/bus/inspectorBus.js";
 import { appendEventToLog } from "./src/bus/eventLog.js";
@@ -26,6 +27,7 @@ app.get("/api/health", (req, res) => {
 app.use("/api", sessionRoutes);
 app.use("/api", senseRoutes);
 app.use("/api", debugRoutes);
+app.use("/api", compileRoutes);
 
 // 세션 폴더 안의 파일(업로드한 사진 등)을 브라우저에서 바로 볼 수 있게 정적으로 서빙
 app.use("/sessions", express.static(SESSIONS_DIR));

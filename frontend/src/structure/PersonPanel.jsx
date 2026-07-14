@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { socket } from '../lib/socket'
+import { generateSceneImage } from '../lib/api'
 
 const BACKEND_URL = import.meta.env.VITE_BACKEND_URL || 'http://localhost:3002'
 const THUMB_WIDTH = 200
@@ -72,22 +73,47 @@ function EpisodeField({ label, value }) {
   )
 }
 
-function EpisodeCard({ episode }) {
+function EpisodeCard({ episode, resolveLabel, imageState, onGenerateImage, imageUrl }) {
+  const companionLabels = (episode.companions || []).map(resolveLabel).filter(Boolean)
+  const status = imageState?.status || 'idle'
+
   return (
     <div style={{ border: '1px solid #eee', borderRadius: 8, padding: 8, background: '#fafafa' }}>
       <EpisodeField label="when" value={episode.when} />
       <EpisodeField label="where" value={episode.where} />
       <EpisodeField label="what" value={episode.what} />
       <EpisodeField label="emotion" value={episode.emotion} />
+      <EpisodeField label="with" value={companionLabels.length > 0 ? companionLabels.join(', ') : null} />
       <p style={{ fontSize: 11, color: '#999', margin: '6px 0 0 0', fontStyle: 'italic' }}>
         "{episode.text}" <span style={{ fontStyle: 'normal' }}>(확률 {episode.confidence})</span>
       </p>
+
+      {status === 'done' && imageUrl && (
+        <img
+          src={imageUrl}
+          alt="생성된 장면"
+          style={{ width: '100%', borderRadius: 6, marginTop: 6, display: 'block' }}
+        />
+      )}
+      {status === 'error' && (
+        <p style={{ fontSize: 11, color: 'crimson', margin: '6px 0 0 0' }}>❌ {imageState.error}</p>
+      )}
+
+      <button
+        onClick={onGenerateImage}
+        disabled={status === 'loading'}
+        style={{ marginTop: 6, fontSize: 12 }}
+      >
+        {status === 'loading' ? '⏳ 생성 중...' : status === 'done' ? '🎨 다시 생성' : '🎨 이미지 생성'}
+      </button>
     </div>
   )
 }
 
 function PersonPanel({ session }) {
   const [persons, setPersons] = useState({}) // personId -> { personId, photoFilename, bbox, names, episodes }
+  // "personId:episodeIndex" -> { status: 'loading'|'done'|'error', filename?, error? }
+  const [imageStates, setImageStates] = useState({})
 
   useEffect(() => {
     const handleEvent = (event) => {
@@ -130,6 +156,7 @@ function PersonPanel({ session }) {
                   where: match.where ?? null,
                   what: match.what ?? null,
                   emotion: match.emotion ?? null,
+                  companions: match.companions ?? [],
                 },
               ],
             }
@@ -144,6 +171,30 @@ function PersonPanel({ session }) {
   }, [])
 
   const personList = Object.values(persons)
+
+  // companions에 담긴 personId를 사람이 알아볼 수 있는 라벨로 바꾼다. 이름이 아직
+  // 안 나온 사람과 나온 사람을 한눈에 구분할 수 있도록, 이름 칸을 항상 남겨둔다
+  // (이름을 알면 "person-4 (윤아)", 모르면 "person-4 (-)"). 못 찾으면 personId를 그대로.
+  function nameSlot(names) {
+    return names.length > 0 ? names.join(', ') : '-'
+  }
+
+  function resolveLabel(personId) {
+    const p = persons[personId]
+    if (!p) return shortLabel(personId)
+    return `${shortLabel(p.personId)} (${nameSlot(p.names)})`
+  }
+
+  async function handleGenerateImage(personId, episodeIndex) {
+    const key = `${personId}:${episodeIndex}`
+    setImageStates((prev) => ({ ...prev, [key]: { status: 'loading' } }))
+    try {
+      const data = await generateSceneImage(session.sessionId, personId, episodeIndex)
+      setImageStates((prev) => ({ ...prev, [key]: { status: 'done', filename: data.filename } }))
+    } catch (e) {
+      setImageStates((prev) => ({ ...prev, [key]: { status: 'error', error: e.message } }))
+    }
+  }
 
   return (
     <div style={{ marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
@@ -176,21 +227,50 @@ function PersonPanel({ session }) {
               }}
             >
               {photoUrl && <CroppedThumbnail photoUrl={photoUrl} bbox={person.bbox} />}
-              <div>
-                <b style={{ fontSize: 13 }}>
-                  {shortLabel(person.personId)}
-                  {person.names.length > 0 && ` (${person.names.join(', ')})`}
-                </b>
-                <p style={{ fontSize: 12, color: '#888', margin: '4px 0' }}>
-                  에피소드 {person.episodes.length}개
-                </p>
-              </div>
+              {(() => {
+                // "무엇을(what)"이 명확한 에피소드만 카드로 만든다 — 자기소개("이 사람이 나야")나
+                // 이름만 언급된 발화처럼 장면이라 부르기 애매한 것까지 카드로 쌓이면 나중에
+                // 이미지 생성용으로 쓸 때 노이즈가 된다. 원본 데이터(memory.json/events.jsonl)는
+                // 이 필터와 무관하게 전부 그대로 남는다 — 화면에 보여주는 것만 추린다.
+                // originalIndex는 서버의 person.episodes 배열 인덱스와 맞춰야 이미지 생성
+                // 요청이 정확한 에피소드를 가리킨다(필터링 후 화면 순서와는 다를 수 있음).
+                const sceneEpisodes = person.episodes
+                  .map((episode, originalIndex) => ({ episode, originalIndex }))
+                  .filter((item) => item.episode.what)
+                return (
+                  <>
+                    <div>
+                      <b style={{ fontSize: 13 }}>
+                        {shortLabel(person.personId)} ({nameSlot(person.names)})
+                      </b>
+                      <p style={{ fontSize: 12, color: '#888', margin: '4px 0' }}>
+                        에피소드 {sceneEpisodes.length}개
+                      </p>
+                    </div>
 
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {person.episodes.map((ep, idx) => (
-                  <EpisodeCard key={idx} episode={ep} />
-                ))}
-              </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {sceneEpisodes.map(({ episode, originalIndex }) => {
+                        const key = `${person.personId}:${originalIndex}`
+                        const imageState = imageStates[key]
+                        const imageUrl =
+                          imageState?.status === 'done' && session
+                            ? `${BACKEND_URL}/sessions/${session.sessionId}/generated-images/${imageState.filename}`
+                            : null
+                        return (
+                          <EpisodeCard
+                            key={originalIndex}
+                            episode={episode}
+                            resolveLabel={resolveLabel}
+                            imageState={imageState}
+                            imageUrl={imageUrl}
+                            onGenerateImage={() => handleGenerateImage(person.personId, originalIndex)}
+                          />
+                        )
+                      })}
+                    </div>
+                  </>
+                )
+              })()}
             </div>
           )
         })}

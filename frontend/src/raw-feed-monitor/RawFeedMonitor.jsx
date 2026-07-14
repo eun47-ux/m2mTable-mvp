@@ -50,38 +50,76 @@ function RawFeedMonitor({ session, recording }) {
   const [watcherMessage, setWatcherMessage] = useState('')
   const [videoDevices, setVideoDevices] = useState([])
   const [selectedDeviceId, setSelectedDeviceId] = useState('')
+  // connectingRef: 지금 getUserMedia 요청이 이미 진행 중인지. React StrictMode는
+  // 개발 모드에서 마운트를 일부러 두 번 실행하는데, 이 잠금이 없으면 getUserMedia가
+  // 거의 동시에 두 번 나가는 경쟁 상태가 생긴다. 일반 웹캠은 대충 넘어가지만
+  // 아이폰 Continuity Camera는 이런 동시 요청에 훨씬 예민해서 연결이 깨질 수 있다.
+  // mountedRef: 지금 이 effect가 살아있는(cleanup이 아직 안 불린) 상태인지. StrictMode의
+  // 두 번째 마운트에서 다시 true가 되므로, 첫 번째 시도의 결과를 두 번째 마운트에서도
+  // 정상적으로 반영할 수 있다.
+  const connectingRef = useRef(false)
+  const mountedRef = useRef(true)
 
-  // 마운트 시 한 번만 카메라/마이크 권한을 요청하고, 세션과 무관하게 항상 미리보기를 켜둔다.
+  // 카메라/마이크 권한을 요청하고 미리보기를 켠다. 마운트 시 한 번 자동으로 돌고,
+  // "다시 연결" 버튼으로도 똑같이 다시 부를 수 있다(페이지 새로고침 없이 재시도).
   // 권한을 얻기 전에는 enumerateDevices()가 장치 이름을 안 주기 때문에, 반드시
-  // 이 최초 getUserMedia가 성공한 *뒤에* 장치 목록을 가져와야 이름(예: "iPhone")이 제대로 보인다.
-  useEffect(() => {
-    let cancelled = false
+  // getUserMedia가 성공한 *뒤에* 장치 목록을 가져와야 이름(예: "iPhone")이 제대로 보인다 —
+  // 그래서 이 함수가 성공할 때마다 장치 목록도 같이 새로고침된다(방금 연결한 아이폰이
+  // 드롭다운에 뒤늦게 뜨는 경우에도 도움이 됨).
+  async function connectCamera() {
+    if (connectingRef.current) return // 이미 요청 중이면 중복으로 또 보내지 않는다
+    connectingRef.current = true
+    setCameraStatus('카메라 권한 요청 중...')
 
-    navigator.mediaDevices
-      .getUserMedia({ video: true, audio: true })
-      .then((mediaStream) => {
-        if (cancelled) {
-          mediaStream.getTracks().forEach((track) => track.stop())
-          return
-        }
-        setStream(mediaStream)
-        setCameraStatus('✅ 연결됨')
-
-        const currentDeviceId = mediaStream.getVideoTracks()[0]?.getSettings().deviceId
-        if (currentDeviceId) setSelectedDeviceId(currentDeviceId)
-
-        return navigator.mediaDevices.enumerateDevices()
+    try {
+      const mediaStream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true })
+      if (!mountedRef.current) {
+        mediaStream.getTracks().forEach((track) => track.stop())
+        return
+      }
+      // 새 스트림을 확실히 받은 뒤에만 기존 스트림을 정리한다(실패 시 기존 연결을 잃지 않도록).
+      setStream((prev) => {
+        prev?.getTracks().forEach((track) => track.stop())
+        return mediaStream
       })
-      .then((devices) => {
-        if (cancelled || !devices) return
+      setCameraStatus('✅ 연결됨')
+
+      const currentDeviceId = mediaStream.getVideoTracks()[0]?.getSettings().deviceId
+      if (currentDeviceId) setSelectedDeviceId(currentDeviceId)
+
+      const devices = await navigator.mediaDevices.enumerateDevices()
+      if (!mountedRef.current) return
+      setVideoDevices(devices.filter((d) => d.kind === 'videoinput'))
+    } catch (e) {
+      if (!mountedRef.current) return
+      setCameraStatus(`❌ 카메라/마이크 접근 실패: ${e.message}`)
+    } finally {
+      connectingRef.current = false
+    }
+  }
+
+  useEffect(() => {
+    mountedRef.current = true
+    connectCamera()
+    return () => {
+      mountedRef.current = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  // 페이지를 연 뒤에 아이폰을 새로 연결하거나(Continuity Camera) 연결을 끊는 등
+  // 카메라 장치 목록 자체가 바뀌면 브라우저가 devicechange 이벤트를 준다. 이걸 안
+  // 듣고 있으면, 나중에 연결한 아이폰이 "다시 연결"을 누르기 전까지 드롭다운에
+  // 계속 안 뜨는 것처럼 보일 수 있다 — 그래서 항상 최신 목록으로 자동 갱신한다.
+  useEffect(() => {
+    function refreshDeviceList() {
+      navigator.mediaDevices.enumerateDevices().then((devices) => {
         setVideoDevices(devices.filter((d) => d.kind === 'videoinput'))
       })
-      .catch((e) => {
-        setCameraStatus(`❌ 카메라/마이크 접근 실패: ${e.message}`)
-      })
-
+    }
+    navigator.mediaDevices.addEventListener('devicechange', refreshDeviceList)
     return () => {
-      cancelled = true
+      navigator.mediaDevices.removeEventListener('devicechange', refreshDeviceList)
     }
   }, [])
 
@@ -89,17 +127,23 @@ function RawFeedMonitor({ session, recording }) {
   // 지금 쓰던 스트림을 정리하고 그 장치로 새로 스트림을 받는다. 미리보기/구간
   // 녹화/Photo Watcher는 전부 stream state 하나만 보고 있어서 이것만 바꾸면 된다.
   async function handleDeviceChange(deviceId) {
+    if (connectingRef.current) return // 다른 연결 시도와 겹치지 않게
+    connectingRef.current = true
     setSelectedDeviceId(deviceId)
     try {
       const newStream = await navigator.mediaDevices.getUserMedia({
         video: { deviceId: { exact: deviceId } },
         audio: true,
       })
-      stream?.getTracks().forEach((track) => track.stop())
-      setStream(newStream)
+      setStream((prev) => {
+        prev?.getTracks().forEach((track) => track.stop())
+        return newStream
+      })
       setCameraStatus('✅ 연결됨')
     } catch (e) {
       setCameraStatus(`❌ 카메라 전환 실패: ${e.message}`)
+    } finally {
+      connectingRef.current = false
     }
   }
 
@@ -293,7 +337,12 @@ function RawFeedMonitor({ session, recording }) {
   return (
     <div style={{ maxWidth: 420, marginTop: 16, padding: 16, border: '1px solid #ddd', borderRadius: 12 }}>
       <h2 style={{ marginTop: 0 }}>Raw Feed Monitor</h2>
-      <p>카메라 상태: {cameraStatus}</p>
+      <p>
+        카메라 상태: {cameraStatus}{' '}
+        <button onClick={() => connectCamera()} style={{ marginLeft: 4 }}>
+          🔄 다시 연결
+        </button>
+      </p>
       {videoDevices.length > 0 && (
         <select
           value={selectedDeviceId}

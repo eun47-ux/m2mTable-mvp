@@ -25,6 +25,13 @@ function saveMemory(sessionId) {
   fs.writeFileSync(memoryPath(sessionId), JSON.stringify(getMemory(sessionId), null, 2), "utf-8");
 }
 
+// 이미지 생성 라우트 등 다른 모듈이 "지금까지 쌓인 인물/에피소드"를 읽어야 할 때 쓴다.
+// 내부 캐시를 직접 넘기면 실수로 변형될 수 있으니 얕은 복사본을 준다.
+export function getMemorySnapshot(sessionId) {
+  const memory = getMemory(sessionId);
+  return { persons: { ...memory.persons } };
+}
+
 export function registerStructureHandlers() {
   bus.on("event", (event) => {
     if (event.type === "session:created") {
@@ -66,6 +73,7 @@ export function registerStructureHandlers() {
           where: match.where ?? null,
           what: match.what ?? null,
           emotion: match.emotion ?? null,
+          companions: match.companions ?? [],
         });
         if (match.name && !person.names.includes(match.name)) {
           person.names.push(match.name);

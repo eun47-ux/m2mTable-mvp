@@ -26,6 +26,7 @@ export async function attributeSpeech(text, people) {
       where: null,
       what: null,
       emotion: null,
+      companions: [],
     };
   });
 
